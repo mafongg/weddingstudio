@@ -325,7 +325,7 @@ const Store = (() => {
     }
   }
 
-  const api = { mode, onError: null, url: SUPABASE_URL, key: SUPABASE_ANON_KEY };
+  const api = { mode, onError: null, url: SUPABASE_URL, key: SUPABASE_ANON_KEY, role: null };
   const fail = (what, e) => {
     const m = 'GAGAL menyimpan ' + what + (e && e.message ? ' (' + e.message + ')' : '') + '. Perubahan belum masuk database.';
     if (api.onError) api.onError(m);
@@ -339,12 +339,12 @@ const Store = (() => {
       pax:Math.max(1, parseInt(x.pax, 10) || 1),
       status:['pending','yes','maybe','no'].indexOf(x.status) >= 0 ? x.status : 'pending',
       checked_in:!!x.checkedIn, checked_in_at:x.checkedInAt || null };
-    ['id','code','name','pax','status','checkedIn','checkedInAt','rsvpAt'].forEach(k => { delete x[k]; });
+    ['id','code','name','pax','status','checkedIn','checkedInAt','checkedInBy','rsvpAt'].forEach(k => { delete x[k]; });
     row.extra = x;
     return row;
   };
   const gObj = (r) => Object.assign({}, r.extra || {}, { id:r.id, code:r.code, name:r.name, pax:r.pax,
-    status:r.status, checkedIn:r.checked_in, checkedInAt:r.checked_in_at, rsvpAt:r.rsvp_at });
+    status:r.status, checkedIn:r.checked_in, checkedInAt:r.checked_in_at, checkedInBy:r.checked_in_by, rsvpAt:r.rsvp_at });
   const wRow = (w) => {
     if (!UUID.test(String(w.id || ''))) w.id = (crypto && crypto.randomUUID) ? crypto.randomUUID()
       : 'xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx'.replace(/[xy]/g, c => { const r = Math.random() * 16 | 0; return (c === 'x' ? r : (r & 3 | 8)).toString(16); });
@@ -398,23 +398,27 @@ const Store = (() => {
     },
     /* ---- login admin ---- */
     auth: {
-      async isAdmin() { try { const { data, error } = await sb.rpc('is_wedding_admin'); return !error && data === true; } catch (e) { return false; } },
+      async role() { try { const { data, error } = await sb.rpc('my_wedding_role'); api.role = (!error && data) ? data : null; return api.role; } catch (e) { api.role = null; return null; } },
       async restore() {
-        if (!sb) return false;
-        try { const { data } = await sb.auth.getSession(); if (!data || !data.session) return false; return await api.auth.isAdmin(); }
-        catch (e) { return false; }
+        if (!sb) return null;
+        try { const { data } = await sb.auth.getSession(); if (!data || !data.session) return null; return await api.auth.role(); }
+        catch (e) { return null; }
       },
       async signIn(email, pw) {
         try {
           const { error } = await sb.auth.signInWithPassword({ email:email, password:pw });
           if (error) return { ok:false, msg:'Email atau password salah.' };
-          if (!(await api.auth.isAdmin())) { await sb.auth.signOut(); return { ok:false, msg:'Akun ini belum punya akses admin undangan.' }; }
-          return { ok:true };
+          const role = await api.auth.role();
+          if (!role) { await sb.auth.signOut(); return { ok:false, msg:'Akun ini belum punya akses ke undangan ini.' }; }
+          return { ok:true, role:role };
         } catch (e) { return { ok:false, msg:'Tidak bisa terhubung. Periksa koneksi.' }; }
       },
-      async signOut() { try { await sb.auth.signOut(); } catch (e) {} },
+      async signOut() { api.role = null; try { await sb.auth.signOut(); } catch (e) {} },
       async email() { try { const { data } = await sb.auth.getUser(); return data && data.user ? data.user.email : ''; } catch (e) { return ''; } }
     },
+    async users() { const { data, error } = await sb.rpc('list_wedding_users'); if (error) throw error; return data || []; },
+    async grantAccess(email, role) { const { data, error } = await sb.rpc('grant_wedding_access', { p_email:email, p_role:role }); if (error) throw error; return data; },
+    async revokeAccess(uid) { const { data, error } = await sb.rpc('revoke_wedding_access', { p_user_id:uid }); if (error) throw error; return data; },
     async checkIn(code) {
       const { data, error } = await sb.rpc('check_in_guest', { p_code:code });
       if (error) throw error;
@@ -436,6 +440,11 @@ const Store = (() => {
             const { data, error } = await sb.from('wedding_content').select('value').eq('key', 'data').maybeSingle();
             if (error) throw error;
             return data ? data.value : null;
+          }
+          if (key === 'wedding:guests' && api.role === 'checkin') {
+            const { data, error } = await sb.rpc('staff_list_guests');
+            if (error) throw error;
+            return data || [];
           }
           if (key === 'wedding:guests') {
             const rows = await fetchAll('wedding_guests', '*', 'created_at', true);
@@ -897,7 +906,7 @@ function renderInvitation(d, guest){
       '<p class="dres__v">' + esc(d.dress) + '</p></div>' +
     '</div></section>' : '';
 
-  const ticketHTML = g ?
+  const ticketHTML = (g && g.status === 'yes') ?
     '<section class="sec center" id="ticket"><p class="lbl">Your Entry Pass</p>' +
     '<h2 class="ttl">Scan this at the door</h2>' +
     '<div class="pass"><p class="pass__n">' + esc(g.name) + '</p>' +
@@ -1738,8 +1747,8 @@ const NAV = [
 
 function shell(inner){
   return '<div class="app"><aside class="side">' +
-    '<div class="brand">Wedding Studio<small>' + esc(S.data.meta.title) + '</small></div>' +
-    '<nav class="nav">' + NAV.map(n =>
+    '<div class="brand">Wedding Studio<small>' + esc(S.data.meta.title) + (S.role === 'checkin' ? ' &middot; Penerima tamu' : '') + '</small></div>' +
+    '<nav class="nav">' + (S.role === 'checkin' ? NAV.filter(n => n[0] === 'checkin') : NAV).map(n =>
       '<button data-go="' + n[0] + '" class="' + (S.view === n[0] ? 'on' : '') + '">' +
       icon(n[2]) + '<span>' + n[1] + '</span></button>').join('') + '</nav>' +
     '<div class="side__foot">Penyimpanan: <b>' + Store.mode + '</b><br>' + (Store.mode === 'supabase' ? 'Tersimpan di database, nyatu di semua perangkat.' : 'Hanya tersimpan di perangkat ini.') + (Store.mode === 'supabase' ? '<br><a href="#" data-logout style="color:inherit;text-decoration:underline">Keluar</a>' : '') + '</div>' +
@@ -2374,6 +2383,23 @@ function assetsCard(){
     '<div class="grid g2">' + cells + '</div></div>';
 }
 
+const waPhone = (g) => {
+  let d = String(g.phone || '').replace(/[^0-9]/g, '');
+  if (d.indexOf('00') === 0) d = d.slice(2);
+  if (d.charAt(0) === '0') d = '62' + d.slice(1);   // 0812... -> 62812...
+  else if (d.charAt(0) === '8') d = '62' + d;       // 812... -> 62812...
+  return d;
+};
+function waQueue(){ return S.guests.filter(g => waPhone(g) && (!g.waStatus || g.waStatus === 'New')); }
+function waOpen(g){
+  const link = location.origin + location.pathname + '?g=' + g.code;
+  const msg = 'Dengan hormat, kami mengundang ' + g.name + ' pada pernikahan ' +
+    S.data.groom.short + ' & ' + S.data.bride.short + '.\n\nUndangan lengkap:\n' + link +
+    '\n\nMohon konfirmasi kehadiran melalui tautan di atas. Terima kasih.';
+  const ph = waPhone(g);
+  window.open('https://wa.me/' + ph + '?text=' + encodeURIComponent(msg), '_blank');
+}
+
 function viewGuests(){
   if (!S.gl) S.gl = { q:'', status:'', group:'', page:1, per:20 };
   const gl = S.gl;
@@ -2426,7 +2452,8 @@ function viewGuests(){
 
   return '<div class="head"><div><h1>Tamu <span style="color:var(--ink-3);font-weight:300">| ' + totalItems + ' orang</span></h1>' +
     '<p>Cari, saring, dan kelola daftar tamu. Klik baris untuk link & pengaturan; tombol chat untuk WhatsApp.</p></div>' +
-    '<div class="row"><button class="b b--line" data-import>' + icon('plus') + 'Impor</button>' +
+    '<div class="row"><button class="b b--line" data-wa-next>' + icon('chat') + 'WA Berikutnya (' + waQueue().length + ')</button>' +
+    '<button class="b b--line" data-import>' + icon('plus') + 'Impor</button>' +
     '<button class="b b--line" data-excel>' + icon('down') + 'Ekspor</button>' +
     '<button class="b" data-newguest>' + icon('plus') + 'Tambah Tamu</button></div></div>' +
 
@@ -2557,12 +2584,37 @@ function viewWishes(){
       : '<div class="card empty"><h3>Tidak ada yang cocok</h3><p>Ubah filter atau kata kunci.</p></div>');
 }
 
+function viewScanOnly(){
+  return '<div class="head"><div><h1>Check-in</h1>' +
+    '<p>Pindai QR di layar tamu. Kalau QR bermasalah, ketik kode 5 huruf di bawah QR tamu.</p></div>' +
+    '<div>' + stat('<span id="scanCount">0</span>', 'Masuk (sesi ini)', 'stat--ok') + '</div></div>' +
+    '<div class="card"><div class="card__t">Pindai QR</div>' +
+    '<div class="row" style="margin-bottom:14px">' +
+      '<button class="b" data-scan>' + icon('scan') + 'Nyalakan Kamera</button>' +
+      '<button class="b b--line" data-flipcam>Ganti Kamera (' + (S.cam === 'user' ? 'depan' : 'belakang') + ')</button>' +
+      '<button class="b b--line" data-stopscan>Berhenti</button></div>' +
+    '<div id="reader" class="reader"></div>' +
+    '<p id="scanState" class="hint" style="margin-top:12px">Kamera belum aktif.</p></div>' +
+    '<div class="card"><div class="f" style="margin:0"><label for="ciCode">Atau ketik kode tamu</label>' +
+    '<div class="row"><input id="ciCode" placeholder="mis. CCE3U" autocomplete="off" autocapitalize="characters" style="max-width:200px">' +
+    '<button class="b" data-ci-code>Check-in</button></div></div></div>' +
+    '<div class="card"><div class="card__t">Terakhir dipindai</div><div class="wrap"><table><tbody id="lastScans">' +
+    (S.lastScans || []).map(r => '<tr><td><b>' + esc(r.name) + '</b></td><td class="num">' + r.pax + ' orang</td><td>' +
+      (r.already ? '<span class="tag tag--idle">Sudah masuk</span>' : '<span class="tag tag--ok">Masuk</span>') + '</td></tr>').join('') +
+    '</tbody></table></div></div>';
+}
+
 function viewCheckin(){
+  if (S.role === 'checkin') return viewScanOnly();
   const inn = S.guests.filter(x => x.checkedIn);
-  const rows = S.guests.slice(0,200).map(g =>
+  const rows = S.guests.slice(0,1500).map(g =>
     '<tr data-checkin="' + g.id + '"><td><b>' + esc(g.name) + '</b></td>' +
     '<td class="mono">' + esc(g.code) + '</td><td class="num">' + (g.pax || 1) + '</td>' +
     '<td>' + (g.checkedIn ? '<span class="tag tag--ok">Hadir</span>' : '<span class="tag tag--idle">Tap untuk check-in</span>') + '</td></tr>').join('');
+  const by = {}; inn.forEach(g => { const k = g.checkedInBy || 'tanpa catatan'; by[k] = (by[k] || 0) + 1; });
+  const byHTML = (S.role === 'admin' && Object.keys(by).length) ?
+    '<div class="card"><div class="card__t">Dipindai oleh</div><p style="margin:0;color:var(--ink-2)">' +
+    Object.keys(by).map(k => esc(k) + ': <b>' + by[k] + '</b>').join(' &nbsp;&middot;&nbsp; ') + '</p></div>' : '';
 
   return '<div class="head"><div><h1>Check-in</h1>' +
     '<p>Pindai QR di layar tamu, atau cari namanya kalau QR bermasalah. ' +
@@ -2572,12 +2624,14 @@ function viewCheckin(){
     '<div class="card"><div class="card__t">Pindai QR</div>' +
     '<div class="row" style="margin-bottom:14px">' +
       '<button class="b" data-scan>' + icon('scan') + 'Nyalakan Kamera</button>' +
+      '<button class="b b--line" data-flipcam>Ganti Kamera (' + (S.cam === 'user' ? 'depan' : 'belakang') + ')</button>' +
       '<button class="b b--line" data-stopscan>Berhenti</button></div>' +
     '<div id="reader" class="reader"></div>' +
     '<p id="scanState" class="hint" style="margin-top:12px">Kamera belum aktif.</p>' +
     '<p class="hint">Kamera hanya bisa dibuka lewat alamat https. Dari berkas lokal, ' +
     'pakai kamera bawaan HP untuk memindai — QR tamu berisi tautan yang langsung membuka check-in di sini.</p></div>' +
 
+    byHTML +
     '<div class="card"><div class="f" style="margin:0">' +
     '<label for="q">Atau cari nama / kode</label>' +
     '<input id="q" type="search" placeholder="Ketik nama atau kode tamu" autocomplete="off"></div></div>' +
@@ -2678,6 +2732,7 @@ function codeFrom(text){
 let scanner = null, lastScan = '', lastScanAt = 0;
 
 async function startScan(){
+  if (!S.cam) S.cam = 'environment';
   const box = $('#reader');
   if (!box) return;
   box.innerHTML = '<p class="hint" style="margin:0">Memuat pemindai...</p>';
@@ -2693,17 +2748,21 @@ async function startScan(){
   try {
     scanner = new window.Html5Qrcode('reader');
     await scanner.start(
-      { facingMode: 'environment' },
+      { facingMode: S.cam },
       { fps: 10, qrbox: { width: 230, height: 230 } },
       onScan,
       () => {}
     );
     $('#scanState').textContent = 'Kamera aktif. Arahkan ke QR tamu.';
   } catch (err){
-    box.innerHTML = '<p class="hint" style="margin:0"><b>Kamera tidak bisa dibuka.</b><br>' +
-      'Pemindai hanya jalan lewat alamat https (misalnya setelah di-hosting di Vercel), ' +
-      'bukan dari berkas lokal. Sementara ini pakai kolom pencarian di bawah, ' +
-      'atau pindai dengan kamera bawaan HP.</p>';
+    const nm = String((err && (err.name || err.message)) || err || '');
+    let why;
+    if (!window.isSecureContext) why = 'Pemindai hanya jalan lewat alamat https (bukan dari berkas lokal).';
+    else if (/NotAllowed|Permission|denied/i.test(nm)) why = 'Izin kamera ditolak. Klik ikon gembok di sebelah alamat website, ubah Kamera menjadi Izinkan, lalu muat ulang halaman dan tekan Nyalakan Kamera lagi.';
+    else if (/NotFound|Devices|no camera/i.test(nm)) why = 'Perangkat ini tidak punya kamera yang terdeteksi. Pakai HP, atau gunakan kolom pencarian di bawah.';
+    else if (/NotReadable|TrackStart|in use/i.test(nm)) why = 'Kamera sedang dipakai aplikasi lain (misalnya Zoom atau kamera bawaan). Tutup aplikasi itu lalu coba lagi.';
+    else why = 'Penyebab tidak diketahui (' + esc(nm.slice(0, 80)) + '). Coba muat ulang halaman, atau pakai kolom pencarian di bawah.';
+    box.innerHTML = '<p class="hint" style="margin:0"><b>Kamera tidak bisa dibuka.</b><br>' + why + '</p>';
     scanner = null;
   }
 }
@@ -2714,6 +2773,16 @@ async function stopScan(){
   scanner = null;
   const b = $('#reader'); if (b) b.innerHTML = '';
   const st = $('#scanState'); if (st) st.textContent = 'Kamera berhenti.';
+}
+
+function noteScan(x){
+  if (!S.lastScans) S.lastScans = [];
+  S.lastScans.unshift(x); S.lastScans = S.lastScans.slice(0, 8);
+  const box = $('#lastScans');
+  if (box) box.innerHTML = S.lastScans.map(r =>
+    '<tr><td><b>' + esc(r.name) + '</b></td><td class="num">' + r.pax + ' orang</td><td>' +
+    (r.already ? '<span class="tag tag--idle">Sudah masuk</span>' : '<span class="tag tag--ok">Masuk</span>') + '</td></tr>').join('');
+  const n = $('#scanCount'); if (n) n.textContent = S.lastScans.filter(r => !r.already).length;
 }
 
 async function onScan(text){
@@ -2737,7 +2806,7 @@ async function onScan(text){
     catch (err){ if (st) st.innerHTML = '<span style="color:var(--bad)"><b>Gagal terhubung ke database. Coba lagi.</b></span>'; toast('Check-in gagal, coba lagi.'); lastScan = ''; return; }
     if (!r || !r.found) return unknown();
     already = !!r.already; name = r.name; pax = r.pax || 1;
-    if (!g){ const gs = await Store.get(K.guests); if (gs) S.guests = gs; g = S.guests.find(x => x.code === c); }
+    if (!g && S.role !== 'checkin'){ const gs = await Store.get(K.guests); if (gs) S.guests = gs; g = S.guests.find(x => x.code === c); }
     if (g){ g.checkedIn = true; g.checkedInAt = r.checked_in_at; }
   } else {
     if (!g) return unknown();
@@ -2745,6 +2814,7 @@ async function onScan(text){
     if (!already){ g.checkedIn = true; g.checkedInAt = new Date().toISOString(); await saveGuests(); }
   }
 
+  noteScan({ name:name, pax:pax, already:already });
   if (already){
     if (st) st.innerHTML = '<span style="color:var(--warn)"><b>' + esc(name) + '</b> sudah masuk sebelumnya.</span>';
     toast(name + ' sudah check-in.');
@@ -2758,14 +2828,32 @@ async function onScan(text){
   if (row) row.innerHTML = '<span class="tag tag--ok">Hadir</span>';
 }
 
+function usersCard(){
+  const lab = { admin:'Admin', checkin:'Penerima tamu' };
+  const rows = (S.users || []).map(u =>
+    '<tr><td>' + esc(u.email) + '</td><td>' + (lab[u.role] || esc(u.role)) + '</td><td style="text-align:right">' +
+    (u.email === S.email ? '<span class="hint" style="margin:0">kamu</span>' : '<button class="b b--line b--sm" data-user-revoke="' + esc(u.user_id) + '">Cabut</button>') +
+    '</td></tr>').join('');
+  return '<div class="card"><div class="card__t">Pengguna &amp; Akses</div>' +
+    '<p style="margin:0 0 12px;color:var(--ink-2)"><b>Admin</b> bisa semuanya. <b>Penerima tamu</b> hanya bisa memindai QR dan mencari tamu di halaman Check-in; tidak bisa melihat ucapan, nomor telepon, atau mengubah data.</p>' +
+    (S.users ? '<div class="wrap"><table><thead><tr><th>Email</th><th>Peran</th><th></th></tr></thead><tbody>' + rows + '</tbody></table></div>'
+             : '<p class="hint">Daftar pengguna belum bisa dimuat.</p>') +
+    '<div class="grid g2" style="margin-top:14px"><div class="f"><label>Email akun</label><input id="uEmail" type="email" placeholder="petugas1@gmail.com"></div>' +
+    '<div class="f"><label>Peran</label><select id="uRole"><option value="checkin">Penerima tamu</option><option value="admin">Admin</option></select></div></div>' +
+    '<button class="b" data-user-add>' + icon('plus') + 'Beri Akses</button>' +
+    '<p class="hint" style="margin-top:10px">Buat akunnya dulu di dashboard Supabase (Authentication, Users, Add user, centang Auto Confirm User), lalu masukkan emailnya di sini.</p></div>';
+}
+
 function viewSettings(){
   return '<div class="head"><div><h1>Pengaturan</h1>' +
     '<p>Akun, cadangan data, dan koneksi.</p></div></div>' +
 
     '<div class="card"><div class="card__t">Umum</div>' +
       fld('Nama proyek','meta.title') +
-      (Store.mode === 'supabase' ? '<p style="margin:14px 0 0;color:var(--ink-2)">Masuk sebagai <b>' + esc(S.email || '') + '</b>. ' +
+      (Store.mode === 'supabase' ? '<p style="margin:14px 0 0;color:var(--ink-2)">Masuk sebagai <b>' + esc(S.email || '') + '</b> (' + (S.role === 'checkin' ? 'Penerima tamu' : 'Admin') + '). ' +
         '<a href="#" data-logout>Keluar</a></p>' : '') + '</div>' +
+
+    (Store.mode === 'supabase' && S.role === 'admin' ? usersCard() : '') +
 
     '<div class="card"><div class="card__t">Cadangan Data</div>' +
       '<p style="margin:0 0 14px;color:var(--ink-2)">Ekspor menyimpan konten, tamu, dan ucapan dalam satu berkas JSON. ' +
@@ -2805,7 +2893,7 @@ function render(){
       const btn = $('#go'); btn.disabled = true; $('#lgM').textContent = '';
       const r = await Store.auth.signIn(em, pw);
       if (!r.ok){ btn.disabled = false; $('#lgM').textContent = r.msg; return; }
-      await enterAdmin();
+      await enterAdmin(r.role);
     };
     $('#go').addEventListener('click', tryLogin);
     $('#lgP').addEventListener('keydown', e => { if (e.key === 'Enter') tryLogin(); });
@@ -2813,6 +2901,7 @@ function render(){
     return;
   }
 
+  if (S.role === 'checkin') S.view = 'checkin';
   const views = { dash:viewDash, stats:viewStats, content:viewContent, theme:viewTheme, guests:viewGuests,
                   rsvp:viewRsvp, wishes:viewWishes, checkin:viewCheckin, opens:viewOpens, settings:viewSettings };
   $('#root').innerHTML = shell((views[S.view] || viewDash)());
@@ -3222,8 +3311,27 @@ document.addEventListener('click', async (e) => {
   if (el('[data-logout]')){
     e.preventDefault();
     await Store.auth.signOut();
-    S.unlocked = false; S.guests = []; S.wishes = []; S.opens = []; S.data = seed();
+    S.unlocked = false; S.role = null; S.guests = []; S.wishes = []; S.opens = []; S.data = seed();
     render(); return;
+  }
+  if (el('[data-user-add]')){
+    const em = ($('#uEmail').value || '').trim(), role = $('#uRole').value;
+    if (!em){ toast('Isi email dulu.'); return; }
+    try {
+      const r = await Store.grantAccess(em, role);
+      if (r && r.ok){ S.users = await Store.users(); render(); toast('Akses diberikan.'); }
+      else if (r && r.reason === 'no_user') toast('Email itu belum punya akun. Buat dulu di dashboard Supabase.');
+      else if (r && r.reason === 'self') toast('Tidak bisa menurunkan peran akunmu sendiri.');
+      else toast('Gagal memberi akses.');
+    } catch (err){ toast('Gagal memberi akses.'); }
+    return;
+  }
+  if ((n = el('[data-user-revoke]'))){
+    try {
+      const r = await Store.revokeAccess(n.dataset.userRevoke);
+      if (r && r.ok){ S.users = await Store.users(); render(); toast('Akses dicabut.'); } else toast('Tidak bisa mencabut akses ini.');
+    } catch (err){ toast('Gagal mencabut akses.'); }
+    return;
   }
   if (el('[data-music-clear]')){ S.data.music = ''; await saveData(); render(); toast('Musik dihapus.'); return; }
   if (el('[data-music-upload]')){
@@ -3244,9 +3352,29 @@ document.addEventListener('click', async (e) => {
   }
   if (el('[data-close]')) { stopScan(); return closeModal(); }
   if (el('[data-scan]')) return startScan();
+  if (el('[data-ci-code]')){
+    const inp = $('#ciCode'); const v = inp ? inp.value.trim() : '';
+    if (!v){ toast('Ketik kode tamu dulu.'); return; }
+    await onScan(v); if (inp){ inp.value = ''; inp.focus(); }
+    return;
+  }
+  if (el('[data-flipcam]')){
+    S.cam = (S.cam === 'user') ? 'environment' : 'user';
+    const wasOn = !!scanner;
+    if (wasOn) await stopScan();
+    const bt = el('[data-flipcam]'); if (bt) bt.textContent = 'Ganti Kamera (' + (S.cam === 'user' ? 'depan' : 'belakang') + ')';
+    if (wasOn) await startScan(); else toast('Kamera ' + (S.cam === 'user' ? 'depan' : 'belakang') + ' dipilih.');
+    return;
+  }
   if (el('[data-stopscan]')) return stopScan();
 
-  if ((n = el('[data-go]'))){ if (S.view === 'checkin') await stopScan(); S.view = n.dataset.go; render(); return; }
+  if ((n = el('[data-go]'))){
+    if (S.role === 'checkin' && n.dataset.go !== 'checkin') return;
+    if (S.view === 'checkin') await stopScan();
+    S.view = n.dataset.go;
+    if (S.view === 'settings' && S.role === 'admin' && Store.mode === 'supabase'){ try { S.users = await Store.users(); } catch (e) { S.users = null; } }
+    render(); return;
+  }
 
   if ((n = el('[data-cover]'))){
     S.data.meta.cover = n.dataset.cover; await saveData(); render();
@@ -3465,17 +3593,20 @@ document.addEventListener('click', async (e) => {
     toast(lines.length + ' tamu ditambahkan.'); return;
   }
 
+  if (el('[data-wa-next]')){
+    const q = waQueue();
+    if (!q.length){ toast('Semua tamu bernomor sudah dikirimi WhatsApp.'); return; }
+    const g = q[0];
+    waOpen(g); g.waStatus = 'Sent'; logGuest(g, 'Status WhatsApp: Sent');
+    await saveGuests(); render();
+    toast('Dibuka untuk ' + g.name + '. Tekan kirim di WhatsApp, lalu klik WA Berikutnya.');
+    return;
+  }
   if ((n = el('[data-wa]'))){
     const g = S.guests.find(x => x.id === n.dataset.wa);
     if (g){
-      const base = location.origin + location.pathname;
-      const link = base + '?g=' + g.code;
-      const msg = 'Dengan hormat, kami mengundang ' + g.name + ' pada pernikahan ' +
-        S.data.groom.short + ' & ' + S.data.bride.short + '.\n\nUndangan lengkap:\n' + link +
-        '\n\nMohon konfirmasi kehadiran melalui tautan di atas. Terima kasih.';
-      const phone = (g.phone || '').replace(/[^0-9]/g, '');
-      const wa = 'https://wa.me/' + (phone ? phone : '') + '?text=' + encodeURIComponent(msg);
-      window.open(wa, '_blank');
+      waOpen(g);
+      if (waPhone(g) && (!g.waStatus || g.waStatus === 'New')){ g.waStatus = 'Sent'; logGuest(g, 'Status WhatsApp: Sent'); await saveGuests(); render(); }
     }
     return; // don't fall through to opening the modal
   }
@@ -3536,10 +3667,20 @@ document.addEventListener('click', async (e) => {
   if ((n = el('[data-checkin]'))){
     const g = S.guests.find(x => x.id === n.dataset.checkin);
     if (g){
-      g.checkedIn = !g.checkedIn;
-      logGuest(g, g.checkedIn ? 'Check-in manual (hadir)' : 'Check-in dibatalkan');
-      await saveGuests(); render();
-      toast(g.checkedIn ? g.name + ' masuk.' : 'Check-in dibatalkan.');
+      if (g.checkedIn){ toast(g.name + ' sudah check-in. Pembatalan lewat detail tamu (admin).'); return; }
+      if (Store.mode === 'supabase'){
+        try {
+          const r = await Store.checkIn(g.code);
+          if (!r || !r.found){ toast('Kode tidak ditemukan.'); return; }
+          g.checkedIn = true; g.checkedInAt = r.checked_in_at; g.checkedInBy = r.checked_in_by;
+          toast(r.already ? g.name + ' sudah check-in.' : g.name + ' masuk.');
+        } catch (err){ toast('Check-in gagal, coba lagi.'); return; }
+      } else {
+        g.checkedIn = true; g.checkedInAt = new Date().toISOString();
+        logGuest(g, 'Check-in manual (hadir)');
+        await saveGuests(); toast(g.name + ' masuk.');
+      }
+      render();
     }
     return;
   }
@@ -3642,6 +3783,10 @@ document.addEventListener('click', async (e) => {
   }
 });
 
+document.addEventListener('keydown', (e) => {
+  if (e.key === 'Enter' && e.target && e.target.id === 'ciCode'){ e.preventDefault(); const b = document.querySelector('[data-ci-code]'); if (b) b.click(); }
+});
+
 /* Slider aset: perbarui pratinjau langsung tanpa memuat ulang, simpan setelah jeda */
 document.addEventListener('input', (e) => {
   const t = e.target;
@@ -3694,6 +3839,10 @@ document.addEventListener('change', async (e) => {
 /* Muat ulang data yang bisa berubah dari luar (RSVP, ucapan, kunjungan, check-in perangkat lain) */
 async function refreshLive(){
   if (Store.mode !== 'supabase' || !S.unlocked || document.hidden) return;
+  if (S.role === 'checkin'){
+    if (scanner || (document.activeElement && /^(INPUT|TEXTAREA|SELECT)$/.test(document.activeElement.tagName))) return;
+    return;
+  }
   if (['dash','stats','rsvp','wishes','opens'].indexOf(S.view) < 0) return;
   if (document.querySelector('#modal.on')) return;
   if (document.activeElement && /^(INPUT|TEXTAREA|SELECT)$/.test(document.activeElement.tagName)) return;
@@ -3707,9 +3856,20 @@ document.addEventListener('visibilitychange', () => { if (!document.hidden) refr
 /* ============================================================
    12. BOOT
    ============================================================ */
-async function enterAdmin(){
+async function enterAdmin(role){
+  S.role = role || 'admin';
   S.email = Store.mode === 'supabase' ? await Store.auth.email() : '';
-  await load();
+  if (S.role === 'checkin'){
+    // penerima tamu: hanya daftar tamu terbatas; judul diambil dari data publik
+    let d = null; try { d = await Store.rpc('get_public_invitation'); } catch (e) {}
+    S.data = d || seed();
+    normalizeData();
+    S.guests = []; S.wishes = []; S.opens = [];
+    S.lastScans = [];
+    S.view = 'checkin';
+  } else {
+    await load();
+  }
   S.unlocked = true;
   render();
 }
@@ -3729,7 +3889,8 @@ async function enterAdmin(){
   }
 
   if (Store.mode === 'supabase'){
-    if (await Store.auth.restore()) return enterAdmin();
+    const rl = await Store.auth.restore();
+    if (rl) return enterAdmin(rl);
     S.data = seed();
     return render();   // tampilkan halaman login
   }
