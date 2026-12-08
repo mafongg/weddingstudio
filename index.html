@@ -837,7 +837,7 @@ function renderInvitation(d, guest){
   const showBuildings = (d.meta.theme === 'burgundy');
   const eventsHTML = (d.events || []).map((e,i) =>
     '<article class="ev reveal">' +
-      (A['venue' + (i === 0 ? 1 : 2)] ? '<img class="vimg v' + (i === 0 ? 1 : 2) + (isDark ? ' dk' : '') + '" src="' + esc(A['venue' + (i === 0 ? 1 : 2)]) + '" alt="">'
+      (A['venue' + (i === 0 ? 1 : 2)] ? '<img class="vimg v' + (i === 0 ? 1 : 2) + (isDark ? ((d.assetLight && d.assetLight['venue' + (i === 0 ? 1 : 2)]) ? '' : ' dk') : ((d.assetLight && d.assetLight['venue' + (i === 0 ? 1 : 2)]) ? ' lt' : '')) + '" src="' + esc(A['venue' + (i === 0 ? 1 : 2)]) + '" alt="">'
         : showBuildings ? '<div class="bldg-slot" data-b="' + (i === 0 ? 'short' : 'tall') + '"></div>' : '') +
       '<p class="lbl">' + esc(e.kind) + '</p>' +
       '<p class="ev__d">' + esc(e.date) + '</p>' +
@@ -1026,6 +1026,7 @@ function renderInvitation(d, guest){
 '.close{position:relative;overflow:hidden}' +
 '.vimg{display:block;margin:0 auto 20px;height:auto}' +
 ['1','2'].map(n => '.vimg.v' + n + '{width:calc(72%*var(--a-venue' + n + '-s));max-width:calc(280px*var(--a-venue' + n + '-s));transform:translate(var(--a-venue' + n + '-x),var(--a-venue' + n + '-y));opacity:var(--a-venue' + n + '-o)}' +
+  '.vimg.lt.v' + n + '{box-sizing:content-box;background:' + (th.bar || t.ink) + ';border-radius:14px;padding:16px 14px 10px;width:calc((72% - 28px)*var(--a-venue' + n + '-s));max-width:calc(252px*var(--a-venue' + n + '-s))}' +
   '.vimg.dk.v' + n + '{box-sizing:content-box;background:#F4EFE4;border-radius:14px;padding:14px 14px 8px;width:calc((72% - 28px)*var(--a-venue' + n + '-s));max-width:calc(252px*var(--a-venue' + n + '-s))}').join('') +
 '.mono{display:block;margin:0 auto 14px;width:auto;max-height:calc(110px*var(--a-monogram-s));max-width:calc(60%*var(--a-monogram-s));transform:translate(var(--a-monogram-x),var(--a-monogram-y));opacity:var(--a-monogram-o)}' +
 '.load__img{display:block;margin:0 auto 14px;max-height:90px;width:auto;max-width:60%}' +
@@ -1991,7 +1992,13 @@ function pickAsset(slot, cb){
           const id = x.getImageData(0, 0, c.width, c.height);
           if (paperToAlpha(id.data, c.width, c.height)) x.putImageData(id, 0, 0);
         }
-        const info = { w: img.width };
+        const info = { w: img.width, light: false };
+        if (slot.paper){
+          const d2 = x.getImageData(0, 0, c.width, c.height).data;
+          let sum = 0, cnt = 0;
+          for (let i = 0; i < d2.length; i += 16){ if (d2[i+3] > 60){ sum += (d2[i] + d2[i+1] + d2[i+2]) / 3; cnt++; } }
+          info.light = cnt > 50 && (sum / cnt) > 170;
+        }
         const type = keepAlpha ? 'image/png' : 'image/jpeg';
         c.toBlob(async (blob) => {
           if (!blob) { toast('Gagal memproses gambar.'); return; }
@@ -3406,6 +3413,7 @@ document.addEventListener('click', async (e) => {
     if (!sl) return;
     pickAsset(sl, async (url, info) => {
       S.data.assets[sl.k] = url;
+      if (sl.paper){ S.data.assetLight = S.data.assetLight || {}; if (info && info.light) S.data.assetLight[sl.k] = true; else delete S.data.assetLight[sl.k]; }
       const ok = await saveData();
       render();
       const small = sl.paper && info && info.w < 600;
